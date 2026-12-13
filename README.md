@@ -1,4 +1,4 @@
-# unrar (Pure Zig)
+# unrar-zig
 
 Pure native **Zig 0.17.1** port of UnRAR 7.3.2 — zero C++ / `libc++` dependencies, providing an embeddable `@import("unrar")` library module and a modern subcommand `unrar` CLI.
 
@@ -46,13 +46,13 @@ unrar comment [--password <pw>] <archive.rar>
 Add as a Zig package dependency:
 
 ```sh
-zig fetch --save git+https://github.com/thecapt1917/unrar#v0.1.0
+zig fetch --save git+https://github.com/thecapt1917/unrar-zig#v0.1.0
 ```
 
 Wire the module in your `build.zig`:
 
 ```zig
-const unrar_dep = b.dependency("unrar", .{
+const unrar_dep = b.dependency("unrar_zig", .{
     .target = target,
     .optimize = optimize,
 });

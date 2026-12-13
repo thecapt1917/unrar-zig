@@ -1,7 +1,7 @@
 .{
-    .name = .unrar,
+    .name = .unrar_zig,
     .version = "0.1.0",
-    .fingerprint = 0xb971ee5a72617235,
+    .fingerprint = 0x0ff0588872617235,
     .minimum_zig_version = "0.17.1",
     .dependencies = .{},
     .paths = .{
