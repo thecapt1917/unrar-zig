@@ -6,6 +6,9 @@ zig-out/
 unrarsrc-*.tar.gz
 unrar-source/
 
+# Planning notes
+PLAN.md
+
 # OS / Editor artifacts
 .DS_Store
 Thumbs.db
