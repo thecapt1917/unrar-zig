@@ -1,0 +1,11 @@
+# Zig build outputs & cache
+.zig-cache/
+zig-out/
+
+# Upstream C++ reference archive & source (not part of pure Zig package)
+unrarsrc-*.tar.gz
+unrar-source/
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
