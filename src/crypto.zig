@@ -442,6 +442,160 @@ pub const AesCbcDecryptor = struct {
     }
 };
 
+const crc32_table: [256]u32 = blk: {
+    @setEvalBranchQuota(4000);
+    var tbl: [256]u32 = undefined;
+    var i: u32 = 0;
+    while (i < 256) : (i += 1) {
+        var c: u32 = i;
+        var bit: usize = 0;
+        while (bit < 8) : (bit += 1) {
+            c = if ((c & 1) != 0) (c >> 1) ^ 0xedb8_8320 else (c >> 1);
+        }
+        tbl[i] = c;
+    }
+    break :blk tbl;
+};
+
+const init_subst_table20 = [256]u8{
+    215, 19,  149, 35,  73,  197, 192, 205, 249, 28,  16,  119, 48,  221, 2,   42,
+    232, 1,   177, 233, 14,  88,  219, 25,  223, 195, 244, 90,  87,  239, 153, 137,
+    255, 199, 147, 70,  92,  66,  246, 13,  216, 40,  62,  29,  217, 230, 86,  6,
+    71,  24,  171, 196, 101, 113, 218, 123, 93,  91,  163, 178, 202, 67,  44,  235,
+    107, 250, 75,  234, 49,  167, 125, 211, 83,  114, 157, 144, 32,  193, 143, 36,
+    158, 124, 247, 187, 89,  214, 141, 47,  121, 228, 61,  130, 213, 194, 174, 251,
+    97,  110, 54,  229, 115, 57,  152, 94,  105, 243, 212, 55,  209, 245, 63,  11,
+    164, 200, 31,  156, 81,  176, 227, 21,  76,  99,  139, 188, 127, 17,  248, 51,
+    207, 120, 189, 210, 8,   226, 41,  72,  183, 203, 135, 165, 166, 60,  98,  7,
+    122, 38,  155, 170, 69,  172, 252, 238, 39,  134, 59,  128, 236, 27,  240, 80,
+    131, 3,   85,  206, 145, 79,  154, 142, 159, 220, 201, 133, 74,  64,  20,  129,
+    224, 185, 138, 103, 173, 182, 43,  34,  254, 82,  198, 151, 231, 180, 58,  10,
+    118, 26,  102, 12,  50,  132, 22,  191, 136, 111, 162, 179, 45,  4,   148, 108,
+    161, 56,  78,  126, 242, 222, 15,  175, 146, 23,  33,  241, 181, 190, 77,  225,
+    0,   46,  169, 186, 68,  95,  237, 65,  53,  208, 253, 168, 9,   18,  100, 52,
+    116, 184, 160, 96,  109, 37,  30,  106, 140, 104, 150, 5,   204, 117, 112, 84,
+};
+
+/// RAR 2.0 / 2.6 stateful 16-byte block cipher (`crypt2.cpp`).
+pub const Crypt20 = struct {
+    subst_table: [256]u8,
+    key: [4]u32,
+
+    pub fn init(password: []const u8) Crypt20 {
+        var self = Crypt20{
+            .subst_table = init_subst_table20,
+            .key = .{ 0xD3A3_B879, 0x3F6D_12F7, 0x7515_A235, 0xA4E7_F123 },
+        };
+
+        var psw: [max_password_rar + 16]u8 = @splat(0);
+        defer std.crypto.secureZero(u8, &psw);
+        const psw_len = @min(password.len, max_password_rar);
+        @memcpy(psw[0..psw_len], password[0..psw_len]);
+
+        var j: usize = 0;
+        while (j < 256) : (j += 1) {
+            var i: usize = 0;
+            while (i < psw_len) : (i += 2) {
+                var n1: usize = @as(u8, @truncate(crc32_table[(psw[i] -% @as(u8, @truncate(j))) & 0xff]));
+                const n2: usize = @as(u8, @truncate(crc32_table[(psw[i + 1] +% @as(u8, @truncate(j))) & 0xff]));
+                var k: usize = 1;
+                while (n1 != n2) : ({
+                    n1 = (n1 + 1) & 0xff;
+                    k += 1;
+                }) {
+                    const idx2 = (n1 + i + k) & 0xff;
+                    const tmp = self.subst_table[n1];
+                    self.subst_table[n1] = self.subst_table[idx2];
+                    self.subst_table[idx2] = tmp;
+                }
+            }
+        }
+
+        var off: usize = 0;
+        while (off < psw_len) : (off += block_size) {
+            self.encryptBlock(psw[off..][0..block_size]);
+        }
+        return self;
+    }
+
+    inline fn substLong(self: *const Crypt20, t: u32) u32 {
+        return @as(u32, self.subst_table[t & 0xff]) |
+            (@as(u32, self.subst_table[(t >> 8) & 0xff]) << 8) |
+            (@as(u32, self.subst_table[(t >> 16) & 0xff]) << 16) |
+            (@as(u32, self.subst_table[(t >> 24) & 0xff]) << 24);
+    }
+
+    inline fn updateKeys(self: *Crypt20, buf: *const [block_size]u8) void {
+        var i: usize = 0;
+        while (i < block_size) : (i += 4) {
+            self.key[0] ^= crc32_table[buf[i]];
+            self.key[1] ^= crc32_table[buf[i + 1]];
+            self.key[2] ^= crc32_table[buf[i + 2]];
+            self.key[3] ^= crc32_table[buf[i + 3]];
+        }
+    }
+
+    pub fn encryptBlock(self: *Crypt20, buf: *[block_size]u8) void {
+        var a = std.mem.readInt(u32, buf[0..4], .little) ^ self.key[0];
+        var b = std.mem.readInt(u32, buf[4..8], .little) ^ self.key[1];
+        var c = std.mem.readInt(u32, buf[8..12], .little) ^ self.key[2];
+        var d = std.mem.readInt(u32, buf[12..16], .little) ^ self.key[3];
+
+        var round: usize = 0;
+        while (round < 32) : (round += 1) {
+            const t1 = (c +% std.math.rotl(u32, d, 11)) ^ self.key[round & 3];
+            const ta = a ^ self.substLong(t1);
+            const t2 = (d ^ std.math.rotl(u32, c, 17)) +% self.key[round & 3];
+            const tb = b ^ self.substLong(t2);
+            a = c;
+            b = d;
+            c = ta;
+            d = tb;
+        }
+
+        std.mem.writeInt(u32, buf[0..4], c ^ self.key[0], .little);
+        std.mem.writeInt(u32, buf[4..8], d ^ self.key[1], .little);
+        std.mem.writeInt(u32, buf[8..12], a ^ self.key[2], .little);
+        std.mem.writeInt(u32, buf[12..16], b ^ self.key[3], .little);
+        self.updateKeys(buf);
+    }
+
+    pub fn decryptBlock(self: *Crypt20, buf: *[block_size]u8) void {
+        const in_copy = buf.*;
+        var a = std.mem.readInt(u32, buf[0..4], .little) ^ self.key[0];
+        var b = std.mem.readInt(u32, buf[4..8], .little) ^ self.key[1];
+        var c = std.mem.readInt(u32, buf[8..12], .little) ^ self.key[2];
+        var d = std.mem.readInt(u32, buf[12..16], .little) ^ self.key[3];
+
+        var round: usize = 32;
+        while (round > 0) {
+            round -= 1;
+            const t1 = (c +% std.math.rotl(u32, d, 11)) ^ self.key[round & 3];
+            const ta = a ^ self.substLong(t1);
+            const t2 = (d ^ std.math.rotl(u32, c, 17)) +% self.key[round & 3];
+            const tb = b ^ self.substLong(t2);
+            a = c;
+            b = d;
+            c = ta;
+            d = tb;
+        }
+
+        std.mem.writeInt(u32, buf[0..4], c ^ self.key[0], .little);
+        std.mem.writeInt(u32, buf[4..8], d ^ self.key[1], .little);
+        std.mem.writeInt(u32, buf[8..12], a ^ self.key[2], .little);
+        std.mem.writeInt(u32, buf[12..16], b ^ self.key[3], .little);
+        self.updateKeys(&in_copy);
+    }
+
+    pub fn decryptInPlace(self: *Crypt20, buf: []u8) CryptoError!void {
+        if ((buf.len & block_mask) != 0) return error.UnalignedCiphertext;
+        var off: usize = 0;
+        while (off < buf.len) : (off += block_size) {
+            self.decryptBlock(buf[off..][0..block_size]);
+        }
+    }
+};
+
 /// Small 4-entry KDF5 cache matching `CryptData::KDF5Cache` (`crypt.hpp:26-46`, `88`)
 /// so multi-header `-hp` and multi-file RAR5 archives don't repeat 32,768 PBKDF2 rounds
 /// when consecutive entries share `(password, salt, lg2_count)`.
@@ -593,4 +747,18 @@ test "AesCbcDecryptor AES-256-CBC multi-block chaining round-trip" {
 
     var bad: [15]u8 = @splat(0);
     try testing.expectError(error.UnalignedCiphertext, dec.decryptInPlace(&bad));
+}
+
+test "Crypt20 RAR 2.0/2.6 multi-block encrypt/decrypt round-trip" {
+    var enc = Crypt20.init("retro-rar20");
+    var dec = Crypt20.init("retro-rar20");
+
+    const expected = "RAR 2.0 32-byte Feistel payload!";
+    var buf: [32]u8 = expected.*;
+    enc.encryptBlock(buf[0..16]);
+    enc.encryptBlock(buf[16..32]);
+    try testing.expect(!std.mem.eql(u8, expected, &buf));
+
+    try dec.decryptInPlace(&buf);
+    try testing.expectEqualStrings(expected, &buf);
 }

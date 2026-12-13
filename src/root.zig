@@ -22,6 +22,7 @@ pub const unpack50 = @import("unpack50.zig");
 pub const rarvm = @import("rarvm.zig");
 pub const ppmd = @import("ppmd.zig");
 pub const unpack30 = @import("unpack30.zig");
+pub const unpack20 = @import("unpack20.zig");
 pub const volume = @import("volume.zig");
 pub const extract = @import("extract.zig");
 pub const archive = @import("archive.zig");

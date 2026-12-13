@@ -1,4 +1,4 @@
-//! Modern subcommand CLI frontend for pure Zig `unrar` (`list`, `extract`, `test`, `cat`).
+//! Modern subcommand CLI frontend for pure Zig `unrar` (`list`, `extract`, `test`, `cat`, `comment`).
 //!
 //! UnRAR source code may be used in any software to handle RAR archives without
 //! limitations free of charge, but cannot be used to develop RAR (WinRAR)
@@ -18,11 +18,12 @@ const usage_text =
     \\
     \\Usage:
     \\  unrar list    [--password <pw>] [--long] <archive.rar>
-    \\  unrar test    [--password <pw>] [--max-dict <bytes>] <archive.rar> [paths...]
+    \\  unrar test    [--password <pw>] [--threads <N>] [--max-dict <bytes>] <archive.rar> [paths...]
     \\  unrar extract [--password <pw>] [-o|--output <dir>] [--overwrite|--skip]
-    \\                [--flat] [--keep-broken] [--no-symlinks] [--max-dict <bytes>]
-    \\                <archive.rar> [paths...]
-    \\  unrar cat     [--password <pw>] <archive.rar> <entry-path>
+    \\                [--flat] [--keep-broken] [--no-symlinks] [--threads <N>]
+    \\                [--max-dict <bytes>] <archive.rar> [paths...]
+    \\  unrar cat     [--password <pw>] [--threads <N>] <archive.rar> <entry-path>
+    \\  unrar comment [--password <pw>] <archive.rar>
     \\
 ;
 
@@ -52,6 +53,7 @@ pub fn main(init: std.process.Init) !void {
     var keep_broken = false;
     var allow_symlinks = true;
     var max_dict: u64 = 512 * 1024 * 1024;
+    var threads: u32 = 1;
     var positionals: std.ArrayList([]const u8) = .empty;
     defer positionals.deinit(init.gpa);
 
@@ -83,6 +85,11 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             max_dict = std.fmt.parseInt(u64, args[i], 10) catch
                 return failCli(stderr, "invalid integer for --max-dict");
+        } else if (std.mem.eql(u8, arg, "--threads") or std.mem.eql(u8, arg, "-j")) {
+            if (i + 1 >= args.len) return failCli(stderr, "missing value for --threads");
+            i += 1;
+            threads = std.fmt.parseInt(u32, args[i], 10) catch
+                return failCli(stderr, "invalid integer for --threads");
         } else {
             try positionals.append(init.gpa, arg);
         }
@@ -98,6 +105,7 @@ pub fn main(init: std.process.Init) !void {
     var arc = unrar.Archive.openPath(init.gpa, init.io, archive_path, .{
         .password = password,
         .max_dict_size = max_dict,
+        .threads = threads,
     }) catch |err| {
         try stderr.print("error opening '{s}': {t}\n", .{ archive_path, err });
         try stderr.flush();
@@ -177,8 +185,16 @@ pub fn main(init: std.process.Init) !void {
         if (!found) {
             return failCli(stderr, "entry not found in archive");
         }
+    } else if (std.mem.eql(u8, subcmd, "comment")) {
+        if (try arc.readComment()) |cmt| {
+            try stdout.writeAll(cmt);
+            if (cmt.len == 0 or cmt[cmt.len - 1] != '\n') {
+                try stdout.writeAll("\n");
+            }
+            try stdout.flush();
+        }
     } else {
-        return failCli(stderr, "unknown subcommand (expected: list, test, extract, cat)");
+        return failCli(stderr, "unknown subcommand (expected: list, test, extract, cat, comment)");
     }
 }
 

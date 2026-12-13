@@ -11,6 +11,7 @@
 //! of resulting package.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
 const BitReader = @import("bit_reader.zig").BitReader;
@@ -24,6 +25,9 @@ const max_inc_lz_match = @import("window.zig").max_inc_lz_match;
 const max_input_buf_size: usize = 0x8000; // 32 KiB (`BitInput::MAX_SIZE`)
 const max_unpack_filters: usize = 8192;
 const max_filter_block_size: usize = 0x40_0000; // 4 MiB
+const max_mt_block_size: usize = 0x20000; // 128 KiB (`unpack50mt.cpp`)
+const max_mt_threads: usize = 8;
+const max_mt_batch_buf: usize = 4 * 1024 * 1024; // 4 MiB batch buffer
 
 pub const UnpackError = error{
     CorruptCompressedData,
@@ -108,6 +112,7 @@ pub const Unpack50 = struct {
     dest_unp_size: u64 = 0,
     unp_size_unknown: bool = false,
     written_file_size: u64 = 0,
+    threads: u32 = 1,
 
     pub fn init(allocator: Allocator) Unpack50 {
         return .{
@@ -129,6 +134,8 @@ pub const Unpack50 = struct {
 
     /// Decompresses a RAR 5.0 (`unp_ver == 50`) or RAR 7.0 (`unp_ver == 70`) file stream.
     /// When `solid == true`, preserves sliding window, `old_dist`, `last_length`, and Huffman tables.
+    /// When `self.threads > 1` (and target is multi-threaded), decodes consecutive blocks <= 128 KiB
+    /// in parallel across worker threads and replays decoded tokens in order.
     pub fn decompress(
         self: *Unpack50,
         source: PackedSource,
@@ -140,9 +147,6 @@ pub const Unpack50 = struct {
         unp_ver: u16,
         solid: bool,
     ) UnpackError!void {
-        if (self.in_buf.len == 0) {
-            self.in_buf = try self.allocator.alloc(u8, max_input_buf_size);
-        }
         try self.window.configure(win_size, max_dict_size, solid);
 
         self.extra_dist = (unp_ver == 70);
@@ -157,6 +161,21 @@ pub const Unpack50 = struct {
             self.tables_read = false;
         }
         self.filters.clearRetainingCapacity();
+
+        if (!builtin.single_threaded and self.threads > 1) {
+            return self.decompressMT(source, sink);
+        }
+        return self.decompressSingle(source, sink);
+    }
+
+    fn decompressSingle(
+        self: *Unpack50,
+        source: PackedSource,
+        sink: OutputSink,
+    ) UnpackError!void {
+        if (self.in_buf.len == 0) {
+            self.in_buf = try self.allocator.alloc(u8, max_input_buf_size);
+        }
 
         self.br = BitReader.init(self.in_buf[0..0]);
         self.read_top = 0;
@@ -730,7 +749,546 @@ pub const Unpack50 = struct {
             .none => return null,
         }
     }
+
+    fn decompressMT(
+        self: *Unpack50,
+        source: PackedSource,
+        sink: OutputSink,
+    ) UnpackError!void {
+        const worker_limit: usize = @intCast(std.math.clamp(self.threads, 2, max_mt_threads));
+
+        var mt_buf: std.ArrayList(u8) = .empty;
+        defer mt_buf.deinit(self.allocator);
+
+        var jobs: [max_mt_threads]BlockJob = undefined;
+        for (&jobs) |*j| {
+            j.* = .{ .allocator = self.allocator };
+        }
+        defer {
+            for (&jobs) |*j| {
+                j.tokens.deinit(self.allocator);
+            }
+        }
+
+        var cursor: usize = 0;
+        var eof = false;
+        var file_done = false;
+        var read_chunk: [32 * 1024]u8 = undefined;
+
+        while (!file_done) {
+            // Compact consumed prefix and top up batch buffer
+            if (cursor > 0) {
+                const rem = mt_buf.items.len - cursor;
+                if (rem > 0) {
+                    std.mem.copyForwards(u8, mt_buf.items[0..rem], mt_buf.items[cursor..]);
+                }
+                mt_buf.shrinkRetainingCapacity(rem);
+                cursor = 0;
+            }
+            while (!eof and mt_buf.items.len < max_mt_batch_buf) {
+                const want = @min(read_chunk.len, max_mt_batch_buf - mt_buf.items.len);
+                const got = try source.read(read_chunk[0..want]);
+                if (got == 0) {
+                    eof = true;
+                    break;
+                }
+                try mt_buf.appendSlice(self.allocator, read_chunk[0..got]);
+            }
+
+            if (cursor >= mt_buf.items.len) break;
+
+            // Scan a batch of consecutive complete blocks <= max_mt_block_size
+            var batch_len: usize = 0;
+            var scan_pos: usize = cursor;
+            var batch_has_new_tables = false;
+            var fallback_single = false;
+
+            while (batch_len < worker_limit and scan_pos < mt_buf.items.len) {
+                if (mt_buf.items.len - scan_pos < 3) {
+                    if (batch_len == 0) fallback_single = true;
+                    break;
+                }
+                const parsed = parseBlockHeaderSlice(mt_buf.items[scan_pos..]) catch |err| {
+                    if (batch_len == 0) return err;
+                    break;
+                };
+                const blk_size: usize = @intCast(parsed.header.block_size);
+                const total_blk_bytes = parsed.header_size + blk_size;
+
+                if (blk_size > max_mt_block_size or scan_pos + total_blk_bytes > mt_buf.items.len) {
+                    if (batch_len == 0) fallback_single = true;
+                    break;
+                }
+
+                // If a block reuses tables from an earlier block in THIS batch that hasn't
+                // been parsed yet, stop scanning so the earlier batch runs and updates `self.tables`.
+                if (!parsed.header.table_present) {
+                    if (batch_has_new_tables) break;
+                    if (!self.tables_read) return error.InvalidHuffmanTable;
+                }
+
+                const job = &jobs[batch_len];
+                job.tokens.clearRetainingCapacity();
+                job.block_data = mt_buf.items[scan_pos + parsed.header_size .. scan_pos + total_blk_bytes];
+                job.header = parsed.header;
+                job.extra_dist = self.extra_dist;
+                job.err = null;
+                if (!parsed.header.table_present) {
+                    job.tables = self.tables;
+                }
+                if (parsed.header.table_present) {
+                    batch_has_new_tables = true;
+                }
+
+                batch_len += 1;
+                scan_pos += total_blk_bytes;
+                if (parsed.header.last_block_in_file) break;
+            }
+
+            if (fallback_single) {
+                var prefixed = PrefixedSource{
+                    .prefix = mt_buf.items[cursor..],
+                    .inner = source,
+                };
+                return self.decompressSingle(prefixed.source(), sink);
+            }
+            if (batch_len == 0) break;
+
+            // Execute batch: jobs[1..batch_len] on worker threads, jobs[0] on current thread
+            var spawned: [max_mt_threads]?std.Thread = @splat(null);
+            defer {
+                for (spawned) |t_opt| {
+                    if (t_opt) |t| t.join();
+                }
+            }
+
+            var j: usize = 1;
+            while (j < batch_len) : (j += 1) {
+                spawned[j] = std.Thread.spawn(.{}, workerDecodeJob, .{&jobs[j]}) catch null;
+                if (spawned[j] == null) {
+                    workerDecodeJob(&jobs[j]);
+                }
+            }
+            workerDecodeJob(&jobs[0]);
+
+            j = 1;
+            while (j < batch_len) : (j += 1) {
+                if (spawned[j]) |t| {
+                    t.join();
+                    spawned[j] = null;
+                }
+            }
+
+            // Validate and replay decoded tokens in strict block order
+            var k: usize = 0;
+            while (k < batch_len) : (k += 1) {
+                if (jobs[k].err) |e| return e;
+                if (jobs[k].header.table_present) {
+                    self.tables = jobs[k].tables;
+                    self.tables_read = true;
+                }
+                const keep_going = try self.replayTokens(jobs[k].tokens.items, sink);
+                if (!keep_going) return;
+                if (jobs[k].header.last_block_in_file) {
+                    file_done = true;
+                }
+            }
+
+            cursor = scan_pos;
+        }
+
+        try self.flushWindowBuf(sink);
+    }
+
+    fn replayTokens(
+        self: *Unpack50,
+        tokens: []const DecodedToken,
+        sink: OutputSink,
+    ) UnpackError!bool {
+        for (tokens) |tok| {
+            self.window.unp_ptr = self.window.wrapUp(self.window.unp_ptr);
+            if (self.window.prev_ptr > self.window.unp_ptr) {
+                self.window.first_win_done = true;
+            }
+            self.window.prev_ptr = self.window.unp_ptr;
+
+            if (self.window.write_border != self.window.unp_ptr and
+                self.window.distanceMod(self.window.write_border, self.window.unp_ptr) <= max_inc_lz_match)
+            {
+                try self.flushWindowBuf(sink);
+                if (!self.unp_size_unknown and self.written_file_size > self.dest_unp_size) {
+                    return false;
+                }
+            }
+
+            switch (tok) {
+                .literal => |b| {
+                    self.window.putByte(b);
+                },
+                .match => |m| {
+                    self.insertOldDist(m.distance);
+                    self.last_length = m.length;
+                    self.window.copyString(m.length, m.distance);
+                },
+                .rep => |r| {
+                    const dist_num: usize = r.dist_num;
+                    const distance = self.old_dist[dist_num];
+                    var idx: usize = dist_num;
+                    while (idx > 0) : (idx -= 1) {
+                        self.old_dist[idx] = self.old_dist[idx - 1];
+                    }
+                    self.old_dist[0] = distance;
+                    self.last_length = r.length;
+                    self.window.copyString(r.length, distance);
+                },
+                .full_rep => {
+                    if (self.last_length != 0) {
+                        self.window.copyString(self.last_length, self.old_dist[0]);
+                    }
+                },
+                .filter => |flt| {
+                    try self.addFilter(flt, sink);
+                },
+            }
+        }
+        return true;
+    }
 };
+
+const PrefixedSource = struct {
+    prefix: []const u8,
+    pos: usize = 0,
+    inner: PackedSource,
+
+    fn source(self: *PrefixedSource) PackedSource {
+        return .{ .ctx = self, .readFn = readErased };
+    }
+
+    fn readErased(ctx: *anyopaque, dst: []u8) anyerror!usize {
+        const self: *PrefixedSource = @ptrCast(@alignCast(ctx));
+        if (self.pos < self.prefix.len) {
+            const n = @min(dst.len, self.prefix.len - self.pos);
+            @memcpy(dst[0..n], self.prefix[self.pos .. self.pos + n]);
+            self.pos += n;
+            return n;
+        }
+        return self.inner.read(dst);
+    }
+};
+
+const DecodedToken = union(enum) {
+    literal: u8,
+    match: struct { length: usize, distance: usize },
+    rep: struct { dist_num: u2, length: usize },
+    full_rep: void,
+    filter: UnpackFilter,
+};
+
+const BlockJob = struct {
+    allocator: Allocator,
+    block_data: []const u8 = &.{},
+    header: BlockHeader = .{},
+    tables: BlockTables = .{},
+    extra_dist: bool = false,
+    tokens: std.ArrayList(DecodedToken) = .empty,
+    err: ?UnpackError = null,
+};
+
+fn workerDecodeJob(job: *BlockJob) void {
+    decodeBlockToTokens(
+        job.allocator,
+        job.block_data,
+        job.header,
+        &job.tables,
+        job.extra_dist,
+        &job.tokens,
+    ) catch |e| {
+        job.err = e;
+    };
+}
+
+fn parseBlockHeaderSlice(data: []const u8) UnpackError!struct { header: BlockHeader, header_size: usize } {
+    if (data.len < 3) return error.UnexpectedEndOfPackedData;
+    const block_flags = data[0];
+    const byte_count: usize = ((block_flags >> 3) & 3) + 1;
+    if (byte_count == 4) return error.InvalidBlockHeader;
+    const header_size = 2 + byte_count;
+    if (data.len < header_size) return error.UnexpectedEndOfPackedData;
+
+    const block_bit_size: u8 = (block_flags & 7) + 1;
+    const saved_checksum = data[1];
+
+    var block_size: u32 = 0;
+    var i: usize = 0;
+    while (i < byte_count) : (i += 1) {
+        const b: u32 = data[2 + i];
+        const shift: u5 = @intCast(i * 8);
+        block_size |= b << shift;
+    }
+
+    const expected_checksum: u8 = 0x5a ^
+        block_flags ^
+        @as(u8, @truncate(block_size)) ^
+        @as(u8, @truncate(block_size >> 8)) ^
+        @as(u8, @truncate(block_size >> 16));
+    if (expected_checksum != saved_checksum) return error.InvalidBlockHeader;
+
+    return .{
+        .header = .{
+            .block_size = @intCast(block_size),
+            .block_bit_size = block_bit_size,
+            .block_start = 0,
+            .last_block_in_file = (block_flags & 0x40) != 0,
+            .table_present = (block_flags & 0x80) != 0,
+        },
+        .header_size = header_size,
+    };
+}
+
+inline fn slotToLengthBr(br: *BitReader, slot: u32) usize {
+    var length: usize = 2;
+    var l_bits: u5 = 0;
+    if (slot < 8) {
+        length += slot;
+    } else {
+        l_bits = @intCast((slot / 4) - 1);
+        length += @as(usize, 4 | (slot & 3)) << l_bits;
+    }
+    if (l_bits > 0) {
+        const rshift: u4 = @intCast(@as(u5, 16) - l_bits);
+        length += br.getBits16() >> rshift;
+        br.addBits(l_bits);
+    }
+    return length;
+}
+
+fn readTablesFromBr(br: *BitReader, tables: *BlockTables, extra_dist: bool) UnpackError!void {
+    var bit_length: [huffman.bc]u8 = @splat(0);
+    var i: usize = 0;
+    while (i < huffman.bc) {
+        const len_val: u8 = @truncate(br.getBits16() >> 12);
+        br.addBits(4);
+        if (len_val == 15) {
+            const zero_count: usize = br.getBits16() >> 12;
+            br.addBits(4);
+            if (zero_count == 0) {
+                bit_length[i] = 15;
+                i += 1;
+            } else {
+                var rem = zero_count + 2;
+                while (rem > 0 and i < huffman.bc) : (rem -= 1) {
+                    bit_length[i] = 0;
+                    i += 1;
+                }
+            }
+        } else {
+            bit_length[i] = len_val;
+            i += 1;
+        }
+    }
+
+    tables.bd.build(&bit_length);
+
+    var table: [huffman.huff_table_size_ext]u8 = @splat(0);
+    const table_size: usize = if (extra_dist) huffman.huff_table_size_ext else huffman.huff_table_size_base;
+    i = 0;
+    while (i < table_size) {
+        if (br.in_addr > br.buf.len) return error.InvalidHuffmanTable;
+        const num = tables.bd.decode(br);
+        if (num < 16) {
+            table[i] = @truncate(num);
+            i += 1;
+        } else if (num < 18) {
+            if (i == 0) return error.InvalidHuffmanTable;
+            var n: usize = undefined;
+            if (num == 16) {
+                n = (br.getBits16() >> 13) + 3;
+                br.addBits(3);
+            } else {
+                n = (br.getBits16() >> 9) + 11;
+                br.addBits(7);
+            }
+            const prev = table[i - 1];
+            while (n > 0 and i < table_size) : (n -= 1) {
+                table[i] = prev;
+                i += 1;
+            }
+        } else {
+            var n: usize = undefined;
+            if (num == 18) {
+                n = (br.getBits16() >> 13) + 3;
+                br.addBits(3);
+            } else {
+                n = (br.getBits16() >> 9) + 11;
+                br.addBits(7);
+            }
+            while (n > 0 and i < table_size) : (n -= 1) {
+                table[i] = 0;
+                i += 1;
+            }
+        }
+    }
+
+    if (br.in_addr > br.buf.len) return error.InvalidHuffmanTable;
+
+    const d_codes: usize = if (extra_dist) huffman.dcx else huffman.dcb;
+    tables.ld.build(table[0..huffman.nc]);
+    tables.dd.build(table[huffman.nc .. huffman.nc + d_codes]);
+    tables.ldd.build(table[huffman.nc + d_codes .. huffman.nc + d_codes + huffman.ldc]);
+    tables.rd.build(table[huffman.nc + d_codes + huffman.ldc .. table_size]);
+}
+
+fn readFilterDataFromBr(br: *BitReader) u32 {
+    const byte_count: usize = (br.getBits16() >> 14) + 1;
+    br.addBits(2);
+    var data: u32 = 0;
+    var i: usize = 0;
+    while (i < byte_count) : (i += 1) {
+        const b: u32 = br.getBits16() >> 8;
+        br.addBits(8);
+        const shift: u5 = @intCast(i * 8);
+        data |= b << shift;
+    }
+    return data;
+}
+
+fn readFilterFromBr(br: *BitReader) UnpackFilter {
+    const block_start = readFilterDataFromBr(br);
+    var block_length: usize = readFilterDataFromBr(br);
+    if (block_length > max_filter_block_size) block_length = 0;
+
+    const raw_type: u3 = @truncate(br.getBits16() >> 13);
+    br.addBits(3);
+    const flt_type: FilterType = switch (raw_type) {
+        0 => .delta,
+        1 => .e8,
+        2 => .e8e9,
+        3 => .arm,
+        else => .none,
+    };
+
+    var channels: u8 = 1;
+    if (flt_type == .delta) {
+        channels = @intCast((br.getBits16() >> 11) + 1);
+        br.addBits(5);
+    }
+
+    return .{
+        .filter_type = flt_type,
+        .block_start = block_start,
+        .block_length = block_length,
+        .channels = channels,
+    };
+}
+
+fn decodeBlockToTokens(
+    allocator: Allocator,
+    block_data: []const u8,
+    bh: BlockHeader,
+    tables: *BlockTables,
+    extra_dist: bool,
+    out_tokens: *std.ArrayList(DecodedToken),
+) UnpackError!void {
+    if (block_data.len == 0) return;
+
+    var br = BitReader.init(block_data);
+    if (bh.table_present) {
+        try readTablesFromBr(&br, tables, extra_dist);
+    }
+
+    const end_byte: usize = block_data.len - 1;
+    while (true) {
+        if (br.in_addr > end_byte or (br.in_addr == end_byte and br.in_bit >= bh.block_bit_size)) {
+            break;
+        }
+
+        const main_slot = tables.ld.decode(&br);
+        if (main_slot < 256) {
+            try out_tokens.append(allocator, .{ .literal = @truncate(main_slot) });
+            continue;
+        }
+
+        if (main_slot >= 262) {
+            var length = slotToLengthBr(&br, main_slot - 262);
+            const dist_slot = tables.dd.decode(&br);
+
+            var distance: usize = 1;
+            var d_bits: u6 = 0;
+            if (dist_slot < 4) {
+                distance += dist_slot;
+            } else {
+                d_bits = @intCast((dist_slot / 2) - 1);
+                const base: usize = @as(usize, 2 | (dist_slot & 1));
+                if (d_bits >= @bitSizeOf(usize)) {
+                    distance = std.math.maxInt(usize);
+                } else {
+                    distance +|= base << @intCast(d_bits);
+                }
+            }
+
+            if (d_bits > 0) {
+                if (d_bits >= 4) {
+                    if (d_bits > 4) {
+                        const extra_bits: u6 = d_bits - 4;
+                        const raw_hi: u64 = if (d_bits > 36) blk: {
+                            const rshift: u6 = @intCast(@as(u7, 68) - d_bits);
+                            break :blk br.getBits64() >> rshift;
+                        } else blk: {
+                            const rshift: u5 = @intCast(36 - d_bits);
+                            break :blk @as(u64, br.getBits32() >> rshift);
+                        };
+                        br.addBits(extra_bits);
+                        const shifted = raw_hi << 4;
+                        if (shifted > std.math.maxInt(usize)) {
+                            distance = std.math.maxInt(usize);
+                        } else {
+                            distance +|= @intCast(shifted);
+                        }
+                    }
+                    const low_dist = tables.ldd.decode(&br);
+                    distance +|= low_dist;
+
+                    if (@sizeOf(usize) == 4 and d_bits >= 30) {
+                        distance = std.math.maxInt(usize);
+                    }
+                } else {
+                    const rshift: u4 = @intCast(16 - d_bits);
+                    distance +|= br.getBits16() >> rshift;
+                    br.addBits(d_bits);
+                }
+            }
+
+            if (distance > 0x100) {
+                length += 1;
+                if (distance > 0x2000) {
+                    length += 1;
+                    if (distance > 0x4_0000) {
+                        length += 1;
+                    }
+                }
+            }
+
+            try out_tokens.append(allocator, .{ .match = .{ .length = length, .distance = distance } });
+            continue;
+        }
+
+        if (main_slot == 256) {
+            const flt = readFilterFromBr(&br);
+            try out_tokens.append(allocator, .{ .filter = flt });
+            continue;
+        }
+
+        if (main_slot == 257) {
+            try out_tokens.append(allocator, .full_rep);
+            continue;
+        }
+
+        const dist_num: u2 = @intCast(main_slot - 258);
+        const len_slot = tables.rd.decode(&br);
+        const length = slotToLengthBr(&br, len_slot);
+        try out_tokens.append(allocator, .{ .rep = .{ .dist_num = dist_num, .length = length } });
+    }
+}
 
 // --- Unit Test Helpers (BitWriter for synthetic RAR5 LZ / Filter / Solid streams) ---
 
@@ -930,4 +1488,84 @@ test "Unpack50 RAR5 filters: DELTA (2-channel), E8E9, and ARM" {
     var arm_in = [_]u8{ 0x0a, 0x00, 0x00, 0xeb };
     const arm_out = (try unp.applyFilter(&arm_in, .{ .filter_type = .arm })).?;
     try testing.expectEqualSlices(u8, &.{ 0x06, 0x00, 0x00, 0xeb }, arm_out);
+}
+
+test "Unpack50 multithreaded multi-block decode matches single-threaded output" {
+    // Build a 3-block RAR5 LZ stream:
+    //   Block 1 (table_present=true, last=false): "ABABAB"
+    //   Block 2 (table_present=true, last=false): "ABABAB" (independent, decoded in parallel!)
+    //   Block 3 (table_present=false, last=true): "ABAB"   (reuses Block 2 tables + window!)
+    var bw = TestBitWriter{ .allocator = testing.allocator };
+    defer bw.deinit();
+
+    try bw.writeBits(1, 4); // sym 0 len 1
+    try bw.writeBits(0, 4); // sym 1
+    try bw.writeBits(2, 4); // sym 2 len 2
+    try bw.writeBits(15, 4);
+    try bw.writeBits(14, 4); // 16 zeros (sym 3..18)
+    try bw.writeBits(2, 4); // sym 19 len 2
+
+    try bw.writeBits(0b11, 2);
+    try bw.writeBits(65 - 11, 7);
+    try bw.writeBits(0b10, 2);
+    try bw.writeBits(0b10, 2);
+    try bw.writeBits(0b11, 2);
+    try bw.writeBits(127, 7);
+    try bw.writeBits(0b11, 2);
+    try bw.writeBits(52 - 11, 7);
+    try bw.writeBits(0b10, 2);
+    try bw.writeBits(0, 4);
+    try bw.writeBits(0b10, 2);
+    try bw.writeBits(0b11, 2);
+    try bw.writeBits(43 - 11, 7);
+    try bw.writeBits(0b10_10_10_10, 8);
+    try bw.writeBits(0b11, 2);
+    try bw.writeBits(120 - 11, 7);
+
+    try bw.writeBits(0b00, 2); // 'A'
+    try bw.writeBits(0b01, 2); // 'B'
+    try bw.writeBits(0b11, 2); // match len=2
+    try bw.writeBits(0b01, 2); // dist=2
+    try bw.writeBits(0b10, 2); // rep-last -> "ABABAB"
+    const fin_tbl = try bw.finish();
+
+    const blk1 = try wrapRar5Block(testing.allocator, fin_tbl.data, fin_tbl.last_bit_size, false, true);
+    defer testing.allocator.free(blk1);
+    const blk2 = try wrapRar5Block(testing.allocator, fin_tbl.data, fin_tbl.last_bit_size, false, true);
+    defer testing.allocator.free(blk2);
+
+    var bw3 = TestBitWriter{ .allocator = testing.allocator };
+    defer bw3.deinit();
+    try bw3.writeBits(0b10, 2); // rep-last ("AB")
+    try bw3.writeBits(0b11, 2); // match len=2
+    try bw3.writeBits(0b11, 2); // dist=4 ("AB")
+    const fin3 = try bw3.finish();
+    const blk3 = try wrapRar5Block(testing.allocator, fin3.data, fin3.last_bit_size, true, false);
+    defer testing.allocator.free(blk3);
+
+    var combined: std.ArrayList(u8) = .empty;
+    defer combined.deinit(testing.allocator);
+    try combined.appendSlice(testing.allocator, blk1);
+    try combined.appendSlice(testing.allocator, blk2);
+    try combined.appendSlice(testing.allocator, blk3);
+
+    // Single-threaded reference
+    var unp_st = Unpack50.init(testing.allocator);
+    defer unp_st.deinit();
+    var src_st = SliceSource{ .data = combined.items };
+    var sink_st = ListSink{ .allocator = testing.allocator };
+    defer sink_st.deinit();
+    try unp_st.decompress(src_st.source(), sink_st.sink(), 256 * 1024, 512 * 1024, 16, false, 50, false);
+
+    // Multi-threaded (4 workers)
+    var unp_mt = Unpack50.init(testing.allocator);
+    defer unp_mt.deinit();
+    unp_mt.threads = 4;
+    var src_mt = SliceSource{ .data = combined.items };
+    var sink_mt = ListSink{ .allocator = testing.allocator };
+    defer sink_mt.deinit();
+    try unp_mt.decompress(src_mt.source(), sink_mt.sink(), 256 * 1024, 512 * 1024, 16, false, 50, false);
+
+    try testing.expectEqualStrings("ABABABABABABABAB", sink_st.list.items);
+    try testing.expectEqualStrings(sink_st.list.items, sink_mt.list.items);
 }

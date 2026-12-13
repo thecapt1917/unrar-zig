@@ -4,11 +4,11 @@ Pure native **Zig 0.17.1** port of UnRAR 7.3.2 — zero C++ / `libc++` dependenc
 
 ## Supported Features
 
-- **RAR 5.0 / 7.0 (`RARFMT50`):** Vint headers, store & LZ decompression (including RAR7 fractional dictionaries up to configurable `max_dict_size`), `DELTA`/`E8`/`E8E9`/`ARM` byte filters, solid archives, AES-256-CBC + PBKDF2-HMAC-SHA256 (`-p` & `-hp` encrypted headers), CRC32 & 8-leaf BLAKE2sp (including password-MAC'd hashes), file copy-references.
-- **RAR 3.x / 2.9 (`RARFMT15`):** Headers with `LHD_LARGE` 64-bit sizes, `encname` Unicode filenames, DOS + `LHD_EXTTIME` timestamps, LZ29, PPMd Variant H (12-byte offset-addressed `SubAllocator`), RARVM standard filters (`E8`, `E8E9`, `ITANIUM`, `DELTA`, `RGB`, `AUDIO`), solid archives, AES-128-CBC + SHA-1 `rar29` KDF (`-p` & `-hp`).
+- **RAR 5.0 / 7.0 (`RARFMT50`):** Vint headers, store & LZ decompression (including RAR7 fractional dictionaries up to configurable `max_dict_size` and optional multithreaded parallel block decoding via `--threads`), `DELTA`/`E8`/`E8E9`/`ARM` byte filters, solid archives, AES-256-CBC + PBKDF2-HMAC-SHA256 (`-p` & `-hp` encrypted headers), CRC32 & 8-leaf BLAKE2sp (including password-MAC'd hashes), file copy-references, and archive comments (`CMT`).
+- **RAR 3.x / 2.9 & RAR 2.0 / 2.6 (`RARFMT15`):** Headers with `LHD_LARGE` 64-bit sizes, `encname` Unicode filenames, DOS + `LHD_EXTTIME` timestamps, LZ29, PPMd Variant H (12-byte offset-addressed `SubAllocator`), RARVM standard filters (`E8`, `E8E9`, `ITANIUM`, `DELTA`, `RGB`, `AUDIO`), RAR 2.0/2.6 LZ20 + adaptive audio predictor + `Crypt20` cipher, solid archives, AES-128-CBC + SHA-1 `rar29` KDF (`-p` & `-hp`), and archive comments (`CMT`, UTF-8 & UTF-16LE).
 - **Archive & Safety Features:** Single-pass SFX prefix scanning, multi-volume spanning (`.partN.rar` and legacy `.rar`/`.r00`), `std.Io` streaming & `Io.Dir` extraction, strict `../` / drive-letter / symlink-escape containment, and default `512 MiB` dictionary OOM guard.
 
-> **Not included (v1):** 1990s RAR 1.4/1.5/2.0, `.rev` Reed-Solomon recovery volumes, multithreaded RAR5 unpacking (`RAR_SMP`), QuickOpen index cache, Windows NTFS ACLs/ADS/MOTW, and POSIX `chown`.
+> **Not included:** 1990s RAR 1.4/1.5, `.rev` Reed-Solomon recovery volumes, QuickOpen index cache, Windows NTFS ACLs/ADS/MOTW, and POSIX `chown`.
 
 ## Building & Testing (Zig 0.17.1)
 
@@ -33,14 +33,33 @@ zig build test --fuzz -Doptimize=safe
 
 ```sh
 unrar list    [--password <pw>] [--long] <archive.rar>
-unrar test    [--password <pw>] [--max-dict <bytes>] <archive.rar> [paths...]
+unrar test    [--password <pw>] [--threads <N>] [--max-dict <bytes>] <archive.rar> [paths...]
 unrar extract [--password <pw>] [-o|--output <dir>] [--overwrite|--skip]
-              [--flat] [--keep-broken] [--no-symlinks] [--max-dict <bytes>]
-              <archive.rar> [paths...]
-unrar cat     [--password <pw>] <archive.rar> <entry-path>
+              [--flat] [--keep-broken] [--no-symlinks] [--threads <N>]
+              [--max-dict <bytes>] <archive.rar> [paths...]
+unrar cat     [--password <pw>] [--threads <N>] <archive.rar> <entry-path>
+unrar comment [--password <pw>] <archive.rar>
 ```
 
 ## Library Usage (`@import("unrar")`)
+
+Add as a Zig package dependency:
+
+```sh
+zig fetch --save git+https://github.com/thecapt1917/unrar#v0.1.0
+```
+
+Wire the module in your `build.zig`:
+
+```zig
+const unrar_dep = b.dependency("unrar", .{
+    .target = target,
+    .optimize = optimize,
+});
+exe.root_module.addImport("unrar", unrar_dep.module("unrar"));
+```
+
+Extract an archive in Zig:
 
 ```zig
 const std = @import("std");

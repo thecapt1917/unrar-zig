@@ -69,6 +69,9 @@ pub const earc_data_crc: u16 = 0x0002;
 pub const earc_rev_space: u16 = 0x0004;
 pub const earc_vol_number: u16 = 0x0008;
 
+// Service subheader flags (stored in FileAttr)
+pub const subhead_flags_cmt_unicode: u32 = 0x0000_0001;
+
 pub const Header3Type = enum {
     main,
     file,
